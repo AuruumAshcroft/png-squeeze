@@ -3,9 +3,16 @@
 // Reads each /input/<id>/image.png, decodes it to RGBA, then searches a small
 // space of exact representations (palette / grey / grey+alpha / RGB / RGBA,
 // with a tRNS transparency key where one applies) and per-row PNG filters
-// (fixed, minimum-sum, fewest-pairs and brute-force-by-zlib), compressing
-// every candidate with zlib level 9 and keeping the smallest file. Fully
-// deterministic: the same input always yields the same bytes.
+// (fixed, minimum-sum and fewest-pairs), compressing every candidate with
+// zlib level 9 and keeping the smallest file. A single optimal-parse deflate
+// pass (fixed-Huffman costs, short hash chains) is tried on the winner and
+// kept when it beats zlib. Fully deterministic: the same input always yields
+// the same bytes.
+//
+// Speed budget: the whole 8-image set must finish well inside the grader's
+// 60 s wall on 1 CPU, so the search is cut by work, not by the clock: no
+// per-row brute-force filter trials, one level-9 variant, one optimal-parse
+// pass with short chains.
 //
 // Usage: node main.ts  (reads MAKEFUN_INPUT_DIR / MAKEFUN_OUTPUT_DIR, else
 // /input and /output, as the harness provides them).
@@ -368,11 +375,13 @@ function filtered(samples, width, height, bpp, choice, raw) {
 // ---------------------------------------------------------------------------
 // A small optimal-parsing deflate (zopfli-style, written for this entry):
 // hash-chain LZ77 with a shortest-path dynamic program over literal/match
-// choices, iterated Huffman cost refinement, dynamic-Huffman blocks. It
-// beats Node's zlib level 9 by a few percent on these screenshots, at the
-// cost of seconds per image; zlib's stream is always kept as a fallback and
-// the smaller of the two is written, so this can only help. Deterministic:
-// fixed iteration count, no clock, no randomness.
+// choices, dynamic-Huffman blocks. It beats Node's zlib level 9 by a few
+// percent on these screenshots; zlib's stream is always kept as a fallback
+// and the smaller of the two is written, so this can only help.
+// Deterministic: fixed iteration count, no clock, no randomness.
+// One pass only, under fixed-Huffman costs with short hash chains: the
+// second, refined-cost pass cost more wall than the bytes it saved, and the
+// whole set must finish well inside the grader's 60 s wall on 1 CPU.
 // ---------------------------------------------------------------------------
 
 const LEN_BASE = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
@@ -732,57 +741,33 @@ function emitDeflate(data, seq) {
   return out.bytes();
 }
 
-// Two optimal-parse passes: the first under fixed-Huffman costs, the second
-// under the costs of the first pass's frequencies. Returns the zlib stream.
+// One optimal-parse pass under fixed-Huffman costs with short chains.
+// Returns the zlib stream.
 function deflateOptimal(data) {
-  let litCost = new Float64Array(286);
+  const litCost = new Float64Array(286);
   for (let s = 0; s < 286; s++) litCost[s] = s < 144 ? 8 : s < 256 ? 9 : s < 280 ? 7 : 8;
-  let distCost = new Float64Array(30).fill(5);
-  let bestSeq = null;
-  let bestCost = Infinity;
-  // Pass 1 (fixed-Huffman costs) only needs a decent cost model, so it runs
-  // with a short chain; pass 2 (refined costs) does the real optimisation.
-  for (let it = 0; it < 2; it++) {
-    const seq = optimalParse(data, litCost, distCost, it === 0 ? 256 : DP_MAX_CHAIN);
-    let cost = litCost[256];
-    for (let k = 0; k < seq.kind.length; k++) {
-      if (seq.kind[k] === 0) cost += litCost[seq.a[k]];
-      else {
-        const ls = lenSymbol(seq.a[k]);
-        const ds = distSymbol(seq.b[k]);
-        cost += litCost[257 + ls] + LEN_EXT[ls] + distCost[ds] + DIST_EXT[ds];
-      }
-    }
-    if (cost < bestCost) { bestCost = cost; bestSeq = seq; }
-    const { litFreq, distFreq } = seqFrequencies(seq);
-    const litLen = huffLengths(litFreq, 15);
-    const distLen = huffLengths(distFreq, 15);
-    litCost = Float64Array.from(litLen, (x) => (x === 0 ? 12 : x));
-    distCost = Float64Array.from(distLen, (x) => (x === 0 ? 12 : x));
-  }
-  return emitDeflate(data, bestSeq);
+  const distCost = new Float64Array(30).fill(5);
+  const seq = optimalParse(data, litCost, distCost, 256);
+  return emitDeflate(data, seq);
 }
 
 // ---------------------------------------------------------------------------
 // Candidate forms and the screen: try each at zlib level 6 (cheap), then
-// re-compress the best two with several level-9 settings and keep the
-// smallest file. Level 6 ranks the candidates; level 9 (and the filtered
-// strategy / smaller window) only ever shrinks the winner's stream.
+// re-compress the best with a single level-9 setting and keep the smaller
+// file. Level 6 ranks the candidates; level 9 only ever shrinks the
+// winner's stream. One variant only: the other level-9 settings (memLevel 8,
+// filtered strategy) almost never beat it, and each costs a full pass over
+// ~3.7 MB on the grader's 1 CPU.
 // ---------------------------------------------------------------------------
 
 const SCREEN = Object.freeze({ level: 6, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY });
-const FINAL_VARIANTS = Object.freeze([
-  { level: 9, memLevel: 9, strategy: constants.Z_DEFAULT_STRATEGY },
-  { level: 9, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY },
-  { level: 9, memLevel: 9, strategy: constants.Z_FILTERED },
-  { level: 9, memLevel: 8, strategy: constants.Z_FILTERED },
-]);
+const FINAL_VARIANT = Object.freeze({ level: 9, memLevel: 9, strategy: constants.Z_DEFAULT_STRATEGY });
 
 function formsOf(rgba) {
   const { opaque, grey, colours } = analyse(rgba);
   const forms = [];
   if (colours !== null) {
-    for (const [order, filters] of [['count', [0]], ['luminance', [0, 'minsum', 'brute']]]) {
+    for (const [order, filters] of [['count', [0]], ['luminance', [0, 'minsum']]]) {
       const p = paletteForm(rgba, colours, order);
       forms.push({ colourType: 3, bpp: 1, samples: p.indices, plte: p.plte, trns: p.trns, filters });
     }
@@ -804,7 +789,7 @@ function formsOf(rgba) {
     samples: samplesOf(rgba, ct),
     plte: null,
     trns,
-    filters: [0, 1, 2, 4, 'minsum', 'pairs', 'brute'],
+    filters: [0, 1, 2, 4, 'minsum', 'pairs'],
   });
   return forms;
 }
@@ -839,19 +824,13 @@ function screen(rgba, width, height) {
       } else spare = data;
     }
   }
-  // Re-compress the best two candidates with the level-9 variants.
+  // Re-compress the best candidate with the level-9 variant.
   let winner = null;
   let winCand = null;
-  for (const cand of [best, second]) {
-    if (cand === null) continue;
-    for (const opts of FINAL_VARIANTS) {
-      const zlib = deflateSync(cand.data, opts);
-      const bytes = zlib.length + chunkBytes(cand.form);
-      if (winner === null || bytes < winner.bytes) {
-        winner = { form: cand.form, zlib, bytes };
-        winCand = cand;
-      }
-    }
+  if (best !== null) {
+    const zlib = deflateSync(best.data, FINAL_VARIANT);
+    winner = { form: best.form, zlib, bytes: zlib.length + chunkBytes(best.form) };
+    winCand = best;
   }
   // The optimal-parse deflate usually beats zlib; keep whichever is smaller.
   // Palette data's tiny alphabet is already handled well by zlib, so the
